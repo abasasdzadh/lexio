@@ -121,26 +121,13 @@ export default {
           return errorResponse("invalid engine (edge or gemini)", 400);
         }
 
-        // Edge cache: repeated words cost zero upstream calls. The "cv=2"
-        // marker keys a fresh namespace so entries written by older builds
-        // (which could contain truncated/broken streams) never match.
-        const cacheKey = new URL(request.url);
-        cacheKey.searchParams.set("cv", "2");
-        cacheKey.searchParams.sort();
-        try {
-          const cached = await caches.default.match(new Request(cacheKey, { method: "GET" }));
-          if (cached) return cached;
-        } catch {
-          /* Cache API unavailable (e.g. *.workers.dev) - synthesize instead */
-        }
-
-        // IMPORTANT: fully buffer the audio BEFORE answering. A streamed
-        // response that errors mid-flight shows up in the browser as an
-        // empty 200 / ERR_CONNECTION_RESET; buffering turns any upstream
-        // failure into a clean JSON error instead.
-        let bytes;
-        let contentType;
-
+        // Voice/rate validation happens up front so the cache key below is
+        // always well-defined.
+        const voice = (
+          searchParams.get("voice") ||
+          (engine === "gemini" ? DEFAULT_GEMINI_VOICE : DEFAULT_VOICE)
+        ).trim();
+        const rate = (searchParams.get("rate") || "+0%").trim();
         if (engine === "gemini") {
           if (!env.GEMINI_API_KEY) {
             return json(
@@ -151,9 +138,54 @@ export default {
               400
             );
           }
-          const voice = (searchParams.get("voice") || DEFAULT_GEMINI_VOICE).trim();
           if (!GEMINI_VOICE_PATTERN.test(voice)) return errorResponse("invalid voice name", 400);
+        } else {
+          if (!VOICE_PATTERN.test(voice)) return errorResponse("invalid voice name", 400);
+          if (!RATE_PATTERN.test(rate)) return errorResponse("invalid rate (e.g. +0% or -15%)", 400);
+        }
 
+        // Edge cache: repeated words cost zero upstream calls. The "cv=2"
+        // marker keys a fresh namespace so entries written by older builds
+        // (which could contain truncated/broken streams) never match.
+        const cacheKey = new URL(request.url);
+        cacheKey.searchParams.set("cv", "2");
+        cacheKey.searchParams.sort();
+        try {
+          const cached = await caches.default.match(new Request(cacheKey, { method: "GET" }));
+          if (cached) return cached;
+        } catch {
+          /* Cache API unavailable (e.g. *.workers.dev) - KV cache handles it */
+        }
+
+        // Permanent KV audio cache: identical text+engine+voice+rate is
+        // synthesized exactly once EVER, protecting the tiny free-tier TTS
+        // quota (~10 requests/day/model) from repeat clicks.
+        const kvKey = `a|${engine}|${voice}|${engine === "edge" ? rate : "-"}|${text}`;
+        if (env.AUDIO_KV) {
+          try {
+            const hit = await env.AUDIO_KV.get(kvKey, { type: "arrayBuffer" });
+            if (hit && hit.byteLength > 0) {
+              return new Response(hit, {
+                headers: {
+                  "Content-Type": engine === "gemini" ? "audio/wav" : "audio/mpeg",
+                  "Cache-Control": "public, max-age=604800",
+                  ...CORS_HEADERS,
+                },
+              });
+            }
+          } catch {
+            /* KV hiccup - fall through to synthesis */
+          }
+        }
+
+        // IMPORTANT: fully buffer the audio BEFORE answering. A streamed
+        // response that errors mid-flight shows up in the browser as an
+        // empty 200 / ERR_CONNECTION_RESET; buffering turns any upstream
+        // failure into a clean JSON error instead.
+        let bytes;
+        let contentType;
+
+        if (engine === "gemini") {
           const synthesized = await synthesizeWithGemini({
             text,
             voice,
@@ -162,11 +194,6 @@ export default {
           bytes = synthesized.bytes;
           contentType = synthesized.contentType; // audio/wav
         } else {
-          const voice = (searchParams.get("voice") || DEFAULT_VOICE).trim();
-          const rate = (searchParams.get("rate") || "+0%").trim();
-          if (!VOICE_PATTERN.test(voice)) return errorResponse("invalid voice name", 400);
-          if (!RATE_PATTERN.test(rate)) return errorResponse("invalid rate (e.g. +0% or -15%)", 400);
-
           const stream = await createAudioStream({ text, voice, rate });
           bytes = new Uint8Array(await new Response(stream).arrayBuffer());
           contentType = "audio/mpeg";
@@ -174,6 +201,17 @@ export default {
 
         if (!bytes || bytes.length === 0) {
           return errorResponse("synthesis produced no audio", 502);
+        }
+
+        // Store the finished audio forever (KV) so the next request for the
+        // same combination never consumes upstream quota.
+        if (env.AUDIO_KV) {
+          try {
+            const value = bytes.slice().buffer;
+            ctx.waitUntil(env.AUDIO_KV.put(kvKey, value).catch(() => {}));
+          } catch {
+            /* non-fatal */
+          }
         }
 
         const response = new Response(bytes.slice(), {

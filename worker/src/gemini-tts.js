@@ -32,8 +32,11 @@
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com";
 
-/** Fallback model for env override / debugging. */
-const DEFAULT_MODELS = ["gemini-3.8-flash-tts"];
+/** Fallback model for env override / debugging.
+ *  NOTE: null means "use each adapter's own model list" (see ADAPTERS).
+ *  A non-empty array here overrides EVERY adapter's models - only set
+ *  it when you want to force a specific model everywhere. */
+const DEFAULT_MODELS = null;
 
 export const DEFAULT_GEMINI_VOICE = "Kore";
 
@@ -284,7 +287,7 @@ export async function synthesizeWithGemini({ text, voice = DEFAULT_GEMINI_VOICE,
   const cached = cacheGet(cacheKey);
   if (cached) return { bytes: cached.bytes, contentType: cached.contentType };
 
-  const modelList = (models && models.length ? models : DEFAULT_MODELS).filter(Boolean);
+  const modelList = models && models.length ? models.filter(Boolean) : DEFAULT_MODELS;
   const attempts = [];
   let lastHttpError = null;
 
@@ -318,9 +321,14 @@ export async function synthesizeWithGemini({ text, voice = DEFAULT_GEMINI_VOICE,
       const status = response.status;
       lastHttpError = { status, detail };
 
-      // Fatal errors: quota - no point trying other shapes
+      // 429 = quota/rate limit for THIS model. Other models have their own
+      // separate quotas, so keep trying the remaining combos instead of
+      // aborting everything (free-tier TTS is ~10 requests/day per model).
       if (status === 429) {
-        throw new GeminiTtsError("Gemini rate limit reached (429)", 429);
+        attempts.push(
+          `${adapter.name}/${combo.model}:429(${shortGoogleError(detail) || "rate limit"})`
+        );
+        continue;
       }
       attempts.push(`${adapter.name}/${combo.model}:${status}(${shortGoogleError(detail) || "no detail"})`);
     } catch (error) {
@@ -332,8 +340,12 @@ export async function synthesizeWithGemini({ text, voice = DEFAULT_GEMINI_VOICE,
   const httpPart = lastHttpError
     ? ` last=${lastHttpError.status}: ${shortGoogleError(lastHttpError.detail)}`
     : "";
+  const allQuota = attempts.length > 0 && attempts.every((a) => a.includes(":429("));
   throw new GeminiTtsError(
-    `Gemini TTS failed after ${attempts.length} attempt(s) [${attempts.join(" | ")}]${httpPart}`,
+    `Gemini TTS failed after ${attempts.length} attempt(s) [${attempts.join(" | ")}]${httpPart}` +
+      (allQuota
+        ? " — free-tier daily TTS quota is exhausted; it resets at midnight US Pacific (about 11:30 Tehran time). Use the Edge engine meanwhile; words you already listened to still replay from cache."
+        : ""),
     lastHttpError?.status || 502
   );
 }
