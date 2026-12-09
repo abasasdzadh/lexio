@@ -201,6 +201,61 @@ export default {
         return response;
       }
 
+      // Geo diagnostic: which Cloudflare datacenter serves this request,
+      // and does Google accept Gemini calls from its egress IP?
+      // Location info is always returned; the Gemini probe (1 tiny free
+      // models.list call) runs only with ?probe=1 to avoid quota waste.
+      if (pathname === "/geo") {
+        const cf = request.cf || {};
+        let egress = null;
+        try {
+          const trace = await (
+            await fetch("https://www.cloudflare.com/cdn-cgi/trace")
+          ).text();
+          const map = Object.fromEntries(
+            trace.trim().split("\n").map((line) => line.split("="))
+          );
+          egress = { ip: map.ip, country: map.loc, colo: map.colo };
+        } catch {
+          egress = null;
+        }
+
+        let geminiProbe = "(append ?probe=1 to run the Gemini test)";
+        if (searchParams.get("probe") === "1") {
+          if (!env.GEMINI_API_KEY) {
+            geminiProbe = { configured: false };
+          } else {
+            try {
+              const r = await fetch(
+                "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+                { headers: { "x-goog-api-key": env.GEMINI_API_KEY } }
+              );
+              const j = await r.json().catch(() => null);
+              geminiProbe = {
+                ok: r.ok,
+                status: r.status,
+                error: r.ok ? null : String(j?.error?.message || "").slice(0, 160),
+              };
+            } catch (e) {
+              geminiProbe = { ok: false, status: 0, error: String(e?.message || e).slice(0, 160) };
+            }
+          }
+        }
+
+        return json({
+          worker: {
+            colo: cf.colo,
+            country: cf.country,
+            city: cf.city,
+            region: cf.region,
+          },
+          egress,
+          geminiProbe,
+          note: "Gemini is blocked by Google only for a few countries (IR, CN, RU, HK...). All Cloudflare datacenters used by Iranian visitors are in supported countries (AE, TR, EG, EU...).",
+          time: new Date().toISOString(),
+        });
+      }
+
       return errorResponse("not found", 404);
     } catch (err) {
       const status = Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599 ? err.status : 500;
