@@ -1,0 +1,15 @@
+{
+  "name": "lexio-worker",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Lexio dictionary API + Edge TTS on Cloudflare Workers",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
